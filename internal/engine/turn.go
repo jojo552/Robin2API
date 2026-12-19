@@ -1182,7 +1182,7 @@ readLoop:
 	if req.ResponseFormat != nil && len(toolCalls) == 0 {
 		validated, err := toolproto.ValidateStructuredOutput(finalText, req.ResponseFormat)
 		if err != nil {
-			return nil, buildStructuredFailureError(finalText, lastShape.RefusalPresent, err, responseStarted)
+			return nil, buildStructuredFailureErrorWithState(finalText, lastShape.RefusalPresent, err, responseStarted, idleCut, modelCompleted)
 		}
 		finalText = validated
 	}

@@ -2,6 +2,7 @@ package toolproto
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -56,8 +57,9 @@ func ParseBoundedJSON(input string, errStatus int) (any, error) {
 
 	dec := json.NewDecoder(strings.NewReader(input))
 	walker := &tokenWalker{
-		dec:    dec,
-		status: errStatus,
+		dec:      dec,
+		status:   errStatus,
+		inputLen: len(input),
 	}
 	val, err := walker.decodeNext(0)
 	if err != nil {
@@ -78,15 +80,16 @@ func ParseBoundedJSONLenient(input string, errStatus int) (any, error) {
 }
 
 // ParseAndRepairBoundedJSON 按严格 RFC 8259 解析 JSON；若本身合法则原样返回 input（零改写），
-// 若仅因字符串内未转义控制字符或尾随逗号失败，则做最小化就地词法修复并返回保留原始键序与文本结构的合法 JSON。
+// 若仅因字符串内非法反斜杠转义、未转义控制字符或尾随逗号失败，则做最小化就地词法修复并返回保留原始键序与文本结构的合法 JSON。
 func ParseAndRepairBoundedJSON(input string, errStatus int) (any, string, error) {
 	val, err := ParseBoundedJSON(input, errStatus)
 	if err == nil {
 		return val, input, nil
 	}
-	repaired, changed1 := escapeRawControlsInJSONStrings(input)
-	repaired2, changed2 := stripTrailingCommasInJSON(repaired)
-	if !changed1 && !changed2 {
+	repaired0, changed0 := repairInvalidEscapesInJSONStrings(input)
+	repaired1, changed1 := escapeRawControlsInJSONStrings(repaired0)
+	repaired2, changed2 := stripTrailingCommasInJSON(repaired1)
+	if !changed0 && !changed1 && !changed2 {
 		return nil, "", err
 	}
 	val2, err2 := ParseBoundedJSON(repaired2, errStatus)
@@ -94,6 +97,83 @@ func ParseAndRepairBoundedJSON(input string, errStatus int) (any, string, error)
 		return nil, "", err2
 	}
 	return val2, repaired2, nil
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// repairInvalidEscapesInJSONStrings fixes illegal backslash escapes inside JSON string literals
+// (e.g. \' -> ', \_ -> \\_, invalid \uXXXX -> \\uXXXX) while leaving valid RFC 8259 escapes untouched.
+func repairInvalidEscapesInJSONStrings(s string) (string, bool) {
+	if len(s) > MaxToolBytes {
+		return s, false
+	}
+	var sb strings.Builder
+	sb.Grow(len(s) + 16)
+	inString := false
+	changed := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !inString {
+			if ch == '"' {
+				inString = true
+			}
+			sb.WriteByte(ch)
+			continue
+		}
+		if ch == '"' {
+			inString = false
+			sb.WriteByte(ch)
+			continue
+		}
+		if ch != '\\' {
+			sb.WriteByte(ch)
+			continue
+		}
+		if i+1 >= len(s) {
+			sb.WriteByte(ch)
+			continue
+		}
+		next := s[i+1]
+		switch next {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			sb.WriteByte(ch)
+			sb.WriteByte(next)
+			i++
+		case 'u':
+			if i+5 < len(s) && isHexByte(s[i+2]) && isHexByte(s[i+3]) && isHexByte(s[i+4]) && isHexByte(s[i+5]) {
+				sb.WriteByte(ch)
+				sb.WriteByte(next)
+				i++
+			} else {
+				sb.WriteString(`\\u`)
+				changed = true
+				i++
+			}
+		case '\'':
+			// Illegal JS-style single-quote escape inside JSON string -> literal apostrophe.
+			sb.WriteByte('\'')
+			changed = true
+			i++
+		default:
+			if next < 0x20 {
+				// Backslash immediately before a raw control char (e.g. \<LF>): escape the backslash
+				// and let escapeRawControlsInJSONStrings escape the control byte next.
+				sb.WriteString(`\\`)
+				changed = true
+			} else {
+				sb.WriteString(`\\`)
+				sb.WriteByte(next)
+				changed = true
+				i++
+			}
+		}
+	}
+	if !changed {
+		return s, false
+	}
+	return sb.String(), true
 }
 
 func stripTrailingCommasInJSON(s string) (string, bool) {
@@ -205,7 +285,19 @@ func escapeRawControlsInJSONStrings(s string) (string, bool) {
 type tokenWalker struct {
 	dec       *json.Decoder
 	status    int
+	inputLen  int
 	nodeCount int
+}
+
+func (w *tokenWalker) wrapDecodeErr(err error) error {
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return newProtoErr("ROBIN_JSON_MALFORMED", w.status, fmt.Sprintf("unexpected EOF at byte %d/%d", w.dec.InputOffset(), w.inputLen))
+	}
+	var se *json.SyntaxError
+	if errors.As(err, &se) {
+		return newProtoErr("ROBIN_JSON_MALFORMED", w.status, fmt.Sprintf("%s at byte %d/%d", se.Error(), se.Offset, w.inputLen))
+	}
+	return newProtoErr("ROBIN_JSON_MALFORMED", w.status, err.Error())
 }
 
 func (w *tokenWalker) bumpNode(depth int) error {
@@ -225,7 +317,7 @@ func (w *tokenWalker) decodeNext(depth int) (any, error) {
 	}
 	tok, err := w.dec.Token()
 	if err != nil {
-		return nil, newProtoErr("ROBIN_JSON_MALFORMED", w.status, err.Error())
+		return nil, w.wrapDecodeErr(err)
 	}
 	return w.expandToken(tok, depth)
 }
@@ -263,7 +355,7 @@ func (w *tokenWalker) decodeObject(depth int) (map[string]any, error) {
 	for w.dec.More() {
 		keyTok, err := w.dec.Token()
 		if err != nil {
-			return nil, newProtoErr("ROBIN_JSON_MALFORMED", w.status, err.Error())
+			return nil, w.wrapDecodeErr(err)
 		}
 		key, ok := keyTok.(string)
 		if !ok {
@@ -280,7 +372,7 @@ func (w *tokenWalker) decodeObject(depth int) (map[string]any, error) {
 	}
 	closeTok, err := w.dec.Token()
 	if err != nil {
-		return nil, newProtoErr("ROBIN_JSON_MALFORMED", w.status, err.Error())
+		return nil, w.wrapDecodeErr(err)
 	}
 	if d, ok := closeTok.(json.Delim); !ok || d != '}' {
 		return nil, newProtoErr("ROBIN_JSON_MALFORMED", w.status, "unclosed_object")
@@ -299,7 +391,7 @@ func (w *tokenWalker) decodeArray(depth int) ([]any, error) {
 	}
 	closeTok, err := w.dec.Token()
 	if err != nil {
-		return nil, newProtoErr("ROBIN_JSON_MALFORMED", w.status, err.Error())
+		return nil, w.wrapDecodeErr(err)
 	}
 	if d, ok := closeTok.(json.Delim); !ok || d != ']' {
 		return nil, newProtoErr("ROBIN_JSON_MALFORMED", w.status, "unclosed_array")

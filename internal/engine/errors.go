@@ -116,6 +116,35 @@ func formatUpstreamPreview(text string, maxRunes int) string {
 	return out
 }
 
+func formatUpstreamTailPreview(text string, maxRunes int) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return ""
+	}
+	if maxRunes <= 0 {
+		maxRunes = 80
+	}
+	var collapsed []rune
+	prevSpace := false
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+			r = ' '
+		} else {
+			prevSpace = false
+		}
+		collapsed = append(collapsed, r)
+	}
+	if len(collapsed) <= maxRunes {
+		return strings.TrimSpace(string(collapsed))
+	}
+	tail := strings.TrimSpace(string(collapsed[len(collapsed)-maxRunes:]))
+	return "…" + tail
+}
+
 var refusalLowerPrefixes = []string{
 	"i cannot",
 	"i can't",
@@ -213,6 +242,10 @@ func conciseProtoReason(err error) string {
 }
 
 func buildStructuredFailureError(finalText string, refusalMarker bool, err error, responseStarted bool) *TurnError {
+	return buildStructuredFailureErrorWithState(finalText, refusalMarker, err, responseStarted, false, false)
+}
+
+func buildStructuredFailureErrorWithState(finalText string, refusalMarker bool, err error, responseStarted, idleCut, modelCompleted bool) *TurnError {
 	preview := formatUpstreamPreview(finalText, maxUpstreamErrorPreviewRunes)
 	if looksLikeUpstreamRefusal(finalText, refusalMarker) {
 		msg := "上游拒绝回答（未输出 JSON）"
@@ -227,9 +260,20 @@ func buildStructuredFailureError(finalText string, refusalMarker bool, err error
 		}
 	}
 	reason := conciseProtoReason(err)
+	if idleCut && !modelCompleted {
+		if reason != "" {
+			reason = "静默超时提前收尾，输出可能不完整；" + reason
+		} else {
+			reason = "静默超时提前收尾，输出可能不完整"
+		}
+	}
 	msg := fmt.Sprintf("结构化 JSON 校验失败（%s）", reason)
 	if preview != "" {
 		msg = fmt.Sprintf("结构化 JSON 校验失败（%s）| 上游实际回复: %q", reason, preview)
+		if strings.HasSuffix(preview, "…") {
+			tail := formatUpstreamTailPreview(finalText, 80)
+			msg += fmt.Sprintf(" | 总长度: %dB | 末尾: %q", len(finalText), tail)
+		}
 	}
 	return &TurnError{
 		Code:            "ROBIN_STRUCTURED_SCHEMA_BAD",

@@ -62,3 +62,23 @@ func TestTurnErrorReadableDefaultsAndPreviews(t *testing.T) {
 		t.Fatalf("expected 50 runes + ellipsis, got len=%d %q", len([]rune(prev)), prev)
 	}
 }
+
+func TestBuildStructuredFailureErrorWithStateIdleCutAndTailPreview(t *testing.T) {
+	longReply := `{"seg_1":{"beat":"Opening","text":"` + strings.Repeat("剧情正文", 90) + `"},"seg_2":{"beat":"Next","text":"琴前三步处未`
+	te := buildStructuredFailureErrorWithState(longReply, false, errors.New("ROBIN_JSON_MALFORMED (unexpected EOF at byte 1200/1200)"), false, true, false)
+	if te.Code != "ROBIN_STRUCTURED_SCHEMA_BAD" || te.Status != 502 {
+		t.Fatalf("unexpected code/status: %+v", te)
+	}
+	got := te.Error()
+	for _, want := range []string{
+		"静默超时提前收尾，输出可能不完整",
+		"unexpected EOF at byte 1200/1200",
+		"总长度:",
+		"末尾:",
+		"琴前三步处未",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in error message: %s", want, got)
+		}
+	}
+}

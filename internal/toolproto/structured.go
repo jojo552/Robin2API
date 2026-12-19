@@ -130,21 +130,31 @@ func ValidateStructuredOutput(content string, rf *ResponseFormat) (string, error
 		return clean, nil
 	} else {
 		bestErr := err
+		allowArray := structuredAllowsArray(rf)
+		directWasJSONRoot := looksLikeJSONRootStart(direct, allowArray)
 
 		// Pass 2: Extract from text outside closed reasoning blocks first so draft JSON inside <think> is ignored.
 		outsideThink := reasoningBlockRE.ReplaceAllString(content, "\n")
-		if clean, schemaErr, ok := extractStructuredFromText(outsideThink, rf); ok {
+		if clean, extractErr, ok := extractStructuredFromText(outsideThink, rf); ok {
 			return clean, nil
-		} else if schemaErr != nil {
-			bestErr = schemaErr
+		} else if extractErr != nil {
+			if pe, ok := extractErr.(*ProtoError); ok && pe.Code == "ROBIN_STRUCTURED_SCHEMA_BAD" {
+				bestErr = extractErr
+			} else if !directWasJSONRoot {
+				bestErr = extractErr
+			}
 		}
 
 		// Pass 3: Fallback across full text when reasoning tags were present (e.g. unclosed <think>).
 		if outsideThink != content {
-			if clean, schemaErr, ok := extractStructuredFromText(content, rf); ok {
+			if clean, extractErr, ok := extractStructuredFromText(content, rf); ok {
 				return clean, nil
-			} else if schemaErr != nil {
-				bestErr = schemaErr
+			} else if extractErr != nil {
+				if pe, ok := extractErr.(*ProtoError); ok && pe.Code == "ROBIN_STRUCTURED_SCHEMA_BAD" {
+					bestErr = extractErr
+				} else if !directWasJSONRoot {
+					bestErr = extractErr
+				}
 			}
 		}
 
@@ -178,6 +188,22 @@ func validateStructuredCandidate(raw string, rf *ResponseFormat) (string, error)
 
 func extractStructuredFromText(text string, rf *ResponseFormat) (string, error, bool) {
 	var bestSchemaErr error
+	var bestJSONErr error
+	allowArray := structuredAllowsArray(rf)
+
+	// 0. If the text (e.g. after stripping <think>) directly starts with a root JSON object/array
+	// (or a single fenced JSON block), capture its exact validation error before scanning sub-blocks.
+	if direct := unwrapSingleJSONCodeBlock(text); looksLikeJSONRootStart(direct, allowArray) {
+		clean, err := validateStructuredCandidate(direct, rf)
+		if err == nil {
+			return clean, nil, true
+		}
+		if pe, ok := err.(*ProtoError); ok && pe.Code == "ROBIN_STRUCTURED_SCHEMA_BAD" {
+			bestSchemaErr = err
+		} else if err != nil {
+			bestJSONErr = err
+		}
+	}
 
 	// 1. Scan Markdown fenced code blocks (json/jsonc/unlabeled), preferring the last valid block.
 	fenced := collectStructuredFencedBlocks(text)
@@ -188,12 +214,14 @@ func extractStructuredFromText(text string, rf *ResponseFormat) (string, error, 
 		}
 		if pe, ok := err.(*ProtoError); ok && pe.Code == "ROBIN_STRUCTURED_SCHEMA_BAD" && bestSchemaErr == nil {
 			bestSchemaErr = err
+		} else if bestJSONErr == nil && looksLikeJSONRootStart(fenced[i], allowArray) {
+			bestJSONErr = err
 		}
 	}
 
-	// 2. Scan balanced JSON spans ({...}, and [...] if schema allows non-object root), preferring the last valid match.
-	allowArray := structuredAllowsArray(rf)
-	spans := collectBalancedJSONSpans(text, allowArray)
+	// 2. Scan top-level balanced JSON spans ({...}, and [...] if schema allows non-object root),
+	// without descending into broken genuine JSON objects to harvest nested child objects.
+	spans, brokenRootErr := collectBalancedJSONSpans(text, allowArray)
 	for i := len(spans) - 1; i >= 0; i-- {
 		clean, err := validateStructuredCandidate(spans[i], rf)
 		if err == nil {
@@ -203,8 +231,14 @@ func extractStructuredFromText(text string, rf *ResponseFormat) (string, error, 
 			bestSchemaErr = err
 		}
 	}
+	if bestJSONErr == nil && brokenRootErr != nil {
+		bestJSONErr = brokenRootErr
+	}
 
-	return "", bestSchemaErr, false
+	if bestSchemaErr != nil {
+		return "", bestSchemaErr, false
+	}
+	return "", bestJSONErr, false
 }
 
 func structuredAllowsArray(rf *ResponseFormat) bool {
@@ -302,24 +336,188 @@ func collectStructuredFencedBlocks(text string) []string {
 	return blocks
 }
 
-func collectBalancedJSONSpans(text string, allowArray bool) []string {
+func collectBalancedJSONSpans(text string, allowArray bool) ([]string, error) {
 	var spans []string
+	var brokenRootErr error
+
+	firstNonSpace := 0
+	for firstNonSpace < len(text) && isJSONSpace(text[firstNonSpace]) {
+		firstNonSpace++
+	}
+
 	for i := 0; i < len(text); i++ {
 		ch := text[i]
 		if ch != '{' && (!allowArray || ch != '[') {
 			continue
 		}
+		// Never treat nested JSON property/array values (e.g. "seg_1": {"beat":...}) as standalone root candidates.
+		if isNestedJSONValuePosition(text, i) {
+			continue
+		}
+		isJSONObj := ch == '{' && looksLikeJSONObjectStart(text, i)
 		end := findBalancedJSONEnd(text, i)
 		if end <= i {
+			if isJSONObj {
+				if brokenRootErr == nil {
+					if _, _, err := ParseAndRepairBoundedJSON(text[i:], 502); err != nil {
+						brokenRootErr = newProtoErr("ROBIN_STRUCTURED_JSON_BAD", 502, err.Error())
+					}
+				}
+				// When the entire response starts with an unclosed root JSON object (truncated),
+				// stop immediately rather than scanning inside it for nested child objects.
+				if i == firstNonSpace {
+					break
+				}
+			}
 			continue
 		}
 		cand := text[i:end]
-		// Only skip over the interior when this span itself is valid (or repairable) JSON;
-		// otherwise keep scanning inside in case stray braces in prose wrapped a real JSON block.
 		if _, _, err := ParseAndRepairBoundedJSON(cand, 502); err == nil {
 			spans = append(spans, cand)
 			i = end - 1
+		} else if isJSONObj {
+			// This balanced span is a genuine JSON object with an internal syntax/limit error
+			// (not stray prose braces like "{note {...}}"); skip its interior so nested child objects
+			// are never misidentified as root responses or mask the real JSON parse error.
+			if brokenRootErr == nil {
+				brokenRootErr = newProtoErr("ROBIN_STRUCTURED_JSON_BAD", 502, err.Error())
+			}
+			i = end - 1
 		}
 	}
-	return spans
+	return spans, brokenRootErr
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func looksLikeJSONRootStart(s string, allowArray bool) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	if trimmed[0] == '{' {
+		return looksLikeJSONObjectStart(trimmed, 0)
+	}
+	return allowArray && trimmed[0] == '['
+}
+
+// looksLikeJSONObjectStart reports whether s[pos] begins a real JSON object (`{}` or `{"key": ...}`)
+// as opposed to prose wrapped in braces (e.g. `{外层说明 {...} 结尾}`).
+func looksLikeJSONObjectStart(s string, pos int) bool {
+	if pos < 0 || pos >= len(s) || s[pos] != '{' {
+		return false
+	}
+	j := pos + 1
+	for j < len(s) && isJSONSpace(s[j]) {
+		j++
+	}
+	if j >= len(s) {
+		return false
+	}
+	if s[j] == '}' {
+		return true
+	}
+	if s[j] != '"' {
+		return false
+	}
+	// Scan the quoted property key (cap length to avoid scanning huge prose).
+	keyLimit := j + 1 + 256
+	if keyLimit > len(s) {
+		keyLimit = len(s)
+	}
+	escaped := false
+	k := j + 1
+	foundEnd := false
+	for ; k < keyLimit; k++ {
+		c := s[k]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if c == '\n' || c == '\r' {
+			return false
+		}
+		if c == '"' {
+			foundEnd = true
+			k++
+			break
+		}
+	}
+	if !foundEnd {
+		return false
+	}
+	for k < len(s) && isJSONSpace(s[k]) {
+		k++
+	}
+	return k < len(s) && s[k] == ':'
+}
+
+// isNestedJSONValuePosition reports whether s[pos] immediately follows a JSON object member key
+// (`{"k": {` or `,"k": {`), nested array value (`"k": [{`), or array element separator (`}, {`).
+func isNestedJSONValuePosition(s string, pos int) bool {
+	j := pos - 1
+	for j >= 0 && isJSONSpace(s[j]) {
+		j--
+	}
+	if j < 0 {
+		return false
+	}
+	switch s[j] {
+	case ':':
+		k := j - 1
+		for k >= 0 && isJSONSpace(s[k]) {
+			k--
+		}
+		if k < 0 || s[k] != '"' {
+			return false
+		}
+		// Scan backwards to opening quote of JSON key.
+		keyFloor := k - 256
+		if keyFloor < 0 {
+			keyFloor = 0
+		}
+		q := k - 1
+		foundOpen := false
+		for q >= keyFloor {
+			c := s[q]
+			if c == '\n' || c == '\r' {
+				return false
+			}
+			if c == '"' {
+				bs := 0
+				for p := q - 1; p >= keyFloor && s[p] == '\\'; p-- {
+					bs++
+				}
+				if bs%2 == 0 {
+					foundOpen = true
+					break
+				}
+			}
+			q--
+		}
+		if !foundOpen {
+			return false
+		}
+		m := q - 1
+		for m >= 0 && isJSONSpace(s[m]) {
+			m--
+		}
+		return m >= 0 && (s[m] == '{' || s[m] == ',')
+	case '[':
+		return isNestedJSONValuePosition(s, j)
+	case ',':
+		k := j - 1
+		for k >= 0 && isJSONSpace(s[k]) {
+			k--
+		}
+		return k >= 0 && (s[k] == '}' || s[k] == ']')
+	default:
+		return false
+	}
 }
